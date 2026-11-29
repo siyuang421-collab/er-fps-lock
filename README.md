@@ -7,21 +7,21 @@ manual FPS limit.
 ## Features
 
 - **FPS Patch** — lock the game to a custom frame rate (20–60 FPS) via the
-  injected DLL symbols `ER_FPS_PATCH_ENABLED` / `ER_FPS_CUSTOM_LIMIT`.
+  SoulMods DLL symbols `ER_FPS_PATCH_ENABLED` / `ER_FPS_CUSTOM_LIMIT`.
 - **Position-Trigger Auto FPS Lock** — define up to 80 points. Walk near an
   *open point* to apply a custom FPS and it stays applied after you leave that
   point, until you reach a *close point*. Deleting the point that is currently
   holding the lock — or clearing the list — restores the native limit right away.
   Points trigger by 3D distance only, on **any map**; the `Map match` row switches
   to same-map-only if a point ever fires wrongly.
-- Per-point FPS, batch add/delete. Ticking a point row deletes that point
-  (same as before); double-click an open-point row to change its FPS.
+- Per-point FPS. Add points from the panel; ticking a point row deletes that
+  point, and double-clicking an open-point row changes its FPS.
 - **Nearest point wins.** When you are inside several overlapping points the
   nearest one decides, and a close point wins ties, so the FPS never flickers
   between two zones.
-- **SoulMods status row** shows how many copies of `soulmods_x64.dll` are loaded
-  (0 / 1 / N). More than one means two timers attached to the same game and
-  nothing will lock — close one of them.
+- **SoulMods status row** shows whether `soulmods_x64.dll` is loaded and how many
+  copies exist (not loaded / 1 copy / N copies). More than one means two timers
+  attached to the same game and nothing will lock — close one of them.
 - **Emergency unlock `Ctrl+F10`** immediately writes `PATCH_ENABLED = 0` and
   turns both the manual and the position trigger off, without hunting through
   the list.
@@ -31,7 +31,8 @@ manual FPS limit.
 - FPS Patch and Position Trigger are **mutually exclusive** — enabling one
   while the other is active refuses with a prompt.
 - Points persist to a text file across CE restarts and game sessions.
-- Resets to native FPS when you close CE.
+- Closing CE restores native FPS when the position trigger is holding the lock;
+  manual mode keeps its limit until you turn it off.
 
 ## Files
 
@@ -50,7 +51,8 @@ All files share the same save data on disk.
   It loads `soulmods_x64.dll` into the game, and that module exports the two
   globals this table writes: `ER_FPS_PATCH_ENABLED` (byte) and
   `ER_FPS_CUSTOM_LIMIT` (float). **You never inject a DLL by hand** - just keep
-  SoulSplitter attached. Until it is loaded, the FPS rows sit on `WAIT (SoulMods)`.
+  SoulSplitter attached. Until it is loaded, the FPS Patch row shows
+  `WAIT (SoulMods)`.
 
 ## Usage
 
@@ -83,7 +85,7 @@ into the same folder on their machine.
 ## Notes
 
 - **No manual injection.** SoulMods is loaded by SoulSplitter itself; there is no
-  separate DLL to inject. If the FPS rows only show `WAIT (SoulMods)`, the timer is
+  separate DLL to inject. If the FPS Patch row shows `WAIT (SoulMods)`, the timer is
   not attached yet and nothing will be limited until it is.
 - **Keep exactly one timer running.** SoulSplitter unloads nothing when it exits,
   and Windows treats the same DLL at two different paths as two separate modules.
