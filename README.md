@@ -18,8 +18,9 @@ manual FPS limit.
   *open point* to apply a custom FPS and it stays applied after you leave that
   point, until you reach a *close point*. Deleting the point that is currently
   holding the lock — or clearing the list — restores the native limit right away.
-  Points trigger by 3D distance only, on **any map**; the `Map match` row switches
-  to same-map-only if a point ever fires wrongly.
+  Points trigger by 3D distance inside the **same map** by default; the `Map match`
+  row can switch to any-map if a point must fire across maps. A latched point is
+  cleared when the current map ID changes.
 - Per-point FPS. Add points from the panel; ticking a point row deletes that
   point, and double-clicking an open-point row changes its FPS.
 - **Nearest point wins.** When you are inside several overlapping points the
@@ -74,7 +75,7 @@ All files share the same save data on disk.
    - `✏ Set FPS` — change an open point's FPS
    - `🗑 Clear All Points` — wipe all points
    - `Trigger radius (m)` — click to change detection radius (default 5)
-   - `Map match` — click to toggle `any map` (default) / `same map only`
+   - `Map match` — click to toggle `same map only` (default) / `any map`
 5. Tick a row in the open/close list to delete that point; double-click an
    open-point row to change its FPS.
 
@@ -101,12 +102,11 @@ that `.txt` into the same `%USERPROFILE%\EldenRingFps` folder on the other PC.
   it shows 2 or more, close every timer, restart the game, then start one timer.
 - **Emergency unlock:** `Ctrl+F10` writes `PATCH_ENABLED = 0` and disables both
   modes immediately, useful if a run gets stuck at a locked frame rate.
-- **Any-map by default:** points are matched purely by 3D distance, so a point
-  saved on one map still fires when you stand at the same coordinates on another
-  map (the map ID is kept only as a label). If coordinate ranges overlap between
-  an open world area and a dungeon and a point triggers where it should not, click
-  the `Map match` row to switch to `same map only`, which restores the strict
-  map-ID comparison.
-- Map IDs in the list use SoulSplitter format (e.g. `m11_00_00_00`) and are
-  metadata only in the default mode.
+- **Same-map by default:** a point only fires when the current map ID matches the
+  map ID saved with the point, so identical coordinates on another map do not
+  trigger it. Click `Map match` to switch to `any map` if you need a point to fire
+  across maps.
+- **No cross-map latch:** if the map ID changes, any latched FPS is cleared
+  immediately; an open point never keeps its frame cap after you leave its map.
+- Map IDs in the list use SoulSplitter format (e.g. `m11_00_00_00`).
 - This is a personal speedrun tool, provided as-is.
