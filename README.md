@@ -6,7 +6,7 @@ manual FPS limit.
 
 ## Demo
 
-[![Elden Ring FPS Lock — 1440p demo](docs/demo-cover.jpg)](https://siyuang421-collab.github.io/er-fps-lock/)
+[![Elden Ring FPS Lock — 1440p demo](docs/demo-cover-1440p.jpg)](https://siyuang421-collab.github.io/er-fps-lock/)
 
 ▶ [Watch the 1440p demo](https://siyuang421-collab.github.io/er-fps-lock/) · [Download the original MP4](https://github.com/siyuang421-collab/er-fps-lock/releases/download/v1.2/EldenRing-FPS-Lock-Demo-1440p.mp4)
 
