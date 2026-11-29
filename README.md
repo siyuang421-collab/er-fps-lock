@@ -94,8 +94,8 @@ that `.txt` into the same `%USERPROFILE%\EldenRingFps` folder on the other PC.
   not attached yet and nothing will be limited until it is.
 - **Keep exactly one timer running.** SoulSplitter unloads nothing when it exits,
   and Windows treats the same DLL at two different paths as two separate modules.
-  If you launch LiveSplit from `E:\...\CE\速通计时器` and later from
-  `D:\...\gvj\CE\速通计时器`, the game ends up with two `soulmods_x64.dll`. CE then
+  If you launch LiveSplit from one copy of `速通计时器` and later from another
+  copy in a different folder, the game ends up with two `soulmods_x64.dll`. CE then
   writes into one copy while the other one drives the frame limiter, so the lock
   silently does nothing. The `SoulMods:` row shows `1 copy` when it is clean; if
   it shows 2 or more, close every timer, restart the game, then start one timer.
