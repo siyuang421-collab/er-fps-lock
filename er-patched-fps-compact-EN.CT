@@ -70,7 +70,7 @@ pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)</AssemblerScript>
         </CheatEntry>
         <CheatEntry>
           <ID>7</ID>
-          <Description>"- No manual DLL injection: SoulSplitter / the timer loads SoulMods automatically; rows show WAIT (SoulMods) until loaded"</Description>
+          <Description>"- No manual DLL injection: SoulSplitter loads SoulMods automatically; rows show WAIT (SoulMods) until loaded"</Description>
           <Color>00FFFF</Color>
           <GroupHeader>1</GroupHeader>
         </CheatEntry>
@@ -82,7 +82,7 @@ pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)</AssemblerScript>
         </CheatEntry>
         <CheatEntry>
           <ID>9</ID>
-          <Description>"- Map match defaults to any map (points fire by distance on every map); toggle it if a point fires somewhere it shouldn't"</Description>
+          <Description>"- Map match defaults to same map only (points require the saved map ID); toggle it if you need a point to fire on any map"</Description>
           <Color>00FFFF</Color>
           <GroupHeader>1</GroupHeader>
         </CheatEntry>
@@ -135,11 +135,18 @@ if _G.AutoFps_Timer then
 end
 
 -- Allocate the config block
+local cfgFresh = false
 if not _G.AutoFps_Config then
   _G.AutoFps_Config = allocateMemory(2304)
   registerSymbol("AutoFps_Config", _G.AutoFps_Config)
+  cfgFresh = true
 end
 local cfg = _G.AutoFps_Config
+
+-- Fresh config defaults to same-map-only
+if cfgFresh then
+  writeFloat(cfg + MAPMODE_OFF, 1.0)
+end
 
 -- Cache of the point we are currently inside
 _G.AutoFps_CurKey = nil
@@ -268,6 +275,11 @@ local function samePoint(l, i)
 end
 
 local function checkTrigger(p)
+  -- Do not carry a latch into another map
+  if _G.AutoFps_Latch ~= nil and p.mapID ~= 0
+     and _G.AutoFps_Latch.mID ~= nil and p.mapID ~= _G.AutoFps_Latch.mID then
+    _G.AutoFps_Latch = nil
+  end
   local radius = readFloat(cfg + RADIUS_OFF)
   local sameMapOnly = readFloat(cfg + MAPMODE_OFF) &gt;= 0.5
   local bestSlot, bestType, bestFps, bestDist = nil, nil, 0, nil
@@ -628,7 +640,7 @@ getMemoryRecordByID(164).Active=false
         </CheatEntry>
         <CheatEntry>
           <ID>165</ID>
-          <Description>"Map match: any map  [click to toggle]"</Description>
+          <Description>"Map match: same map only  [click to toggle]"</Description>
           <Color>66CCFF</Color>
           <VariableType>Auto Assembler Script</VariableType>
           <AssemblerScript>[ENABLE]
@@ -2115,6 +2127,7 @@ function _G.AutoFps_Save(cfg)
   f:write("radius=" .. tostring(radius) .. "\n")
   f:write("limit=" .. tostring(limit) .. "\n")
   f:write("mapmatch=" .. tostring(readFloat(cfg + 0x804)) .. "\n")
+  f:write("mapmatch_v2=1\n")
   for i = 0, 79 do
     local off = i * 24
     local mID = readInteger(cfg + off)
@@ -2136,7 +2149,7 @@ function _G.AutoFps_Load(cfg)
   if not cfg or cfg == 0 then return nil end
   local f = io.open(_G.AutoFps_GetSavePath(), "r")
   if not f then return nil end
-  local savedRadius, savedLimit, savedMapMatch
+  local savedRadius, savedLimit, savedMapMatch, savedMapMatchV2
   local header = f:read("*l")
   if header ~= "ERFPS1" then f:close() return nil end
   while true do
@@ -2148,6 +2161,8 @@ function _G.AutoFps_Load(cfg)
       savedLimit = tonumber(line:sub(7))
     elseif line:sub(1, 9) == "mapmatch=" then
       savedMapMatch = tonumber(line:sub(10))
+    elseif line:sub(1, 12) == "mapmatch_v2=" then
+      savedMapMatchV2 = tonumber(line:sub(13))
     else
       local parts = {}
       for tok in line:gmatch("[^,]+") do parts[#parts + 1] = tok end
@@ -2175,8 +2190,11 @@ function _G.AutoFps_Load(cfg)
   if savedRadius and savedRadius &gt; 0 then
     writeFloat(cfg + 0x800, savedRadius)
   end
-  if savedMapMatch ~= nil then
+  if savedMapMatch ~= nil and savedMapMatchV2 ~= nil then
     writeFloat(cfg + 0x804, (savedMapMatch &gt;= 0.5) and 1 or 0)
+  else
+    -- Old save has no version line: migrate to same-map-only
+    writeFloat(cfg + 0x804, 1)
   end
   return savedLimit
 end
@@ -2361,7 +2379,7 @@ local function tick()
     end
     local txt
     if cnt == 0 then
-      txt = "SoulMods: not loaded (needs SoulSplitter / timer)"
+      txt = "SoulMods: not loaded (needs SoulSplitter)"
     elseif cnt == 1 then
       txt = "SoulMods: loaded (1 copy)"
     else

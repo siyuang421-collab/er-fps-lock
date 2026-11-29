@@ -71,7 +71,7 @@ pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)</AssemblerScript>
         </CheatEntry>
         <CheatEntry>
           <ID>7</ID>
-          <Description>"- 无需手动注入：SoulSplitter / 速通计时器 会自动加载 SoulMods；未加载时显示 WAIT (SoulMods)"</Description>
+          <Description>"- 无需手动注入：SoulSplitter（LiveSplit 的 SoulSplitter 组件）会自动加载 SoulMods；未加载时显示 WAIT (SoulMods)"</Description>
           <Color>00FFFF</Color>
           <GroupHeader>1</GroupHeader>
         </CheatEntry>
@@ -83,7 +83,7 @@ pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)</AssemblerScript>
         </CheatEntry>
         <CheatEntry>
           <ID>9</ID>
-          <Description>"- 地图匹配默认“任意地图”（任何地图上都按距离触发）；若某点误触发，切到“仅同地图”"</Description>
+          <Description>"- 地图匹配默认“仅同地图”（地图 ID 不同不会触发）；需要跨图触发时，切到“任意地图”"</Description>
           <Color>00FFFF</Color>
           <GroupHeader>1</GroupHeader>
         </CheatEntry>
@@ -136,11 +136,18 @@ if _G.AutoFps_Timer then
 end
 
 -- 分配内存
+local cfgFresh = false
 if not _G.AutoFps_Config then
   _G.AutoFps_Config = allocateMemory(2304)
   registerSymbol("AutoFps_Config", _G.AutoFps_Config)
+  cfgFresh = true
 end
 local cfg = _G.AutoFps_Config
+
+-- 新配置默认“仅同地图”
+if cfgFresh then
+  writeFloat(cfg + MAPMODE_OFF, 1.0)
+end
 
 -- 当前所处点位缓存（只在变化时写帧率）
 _G.AutoFps_CurKey = nil
@@ -269,6 +276,11 @@ local function samePoint(l, i)
 end
 
 local function checkTrigger(p)
+  -- 不跨图保留：当前地图 ID 与锁存点不同，立即解除
+  if _G.AutoFps_Latch ~= nil and p.mapID ~= 0
+     and _G.AutoFps_Latch.mID ~= nil and p.mapID ~= _G.AutoFps_Latch.mID then
+    _G.AutoFps_Latch = nil
+  end
   local radius = readFloat(cfg + RADIUS_OFF)
   local sameMapOnly = readFloat(cfg + MAPMODE_OFF) &gt;= 0.5
   local bestSlot, bestType, bestFps, bestDist = nil, nil, 0, nil
@@ -632,7 +644,7 @@ getMemoryRecordByID(164).Active=false
         </CheatEntry>
         <CheatEntry>
           <ID>165</ID>
-          <Description>"地图匹配：任意地图  [点击切换]"</Description>
+          <Description>"地图匹配：仅同地图  [点击切换]"</Description>
           <Color>66CCFF</Color>
           <VariableType>Auto Assembler Script</VariableType>
           <AssemblerScript>[ENABLE]
@@ -2119,6 +2131,7 @@ function _G.AutoFps_Save(cfg)
   f:write("radius=" .. tostring(radius) .. "\n")
   f:write("limit=" .. tostring(limit) .. "\n")
   f:write("mapmatch=" .. tostring(readFloat(cfg + 0x804)) .. "\n")
+  f:write("mapmatch_v2=1\n")
   for i = 0, 79 do
     local off = i * 24
     local mID = readInteger(cfg + off)
@@ -2140,7 +2153,7 @@ function _G.AutoFps_Load(cfg)
   if not cfg or cfg == 0 then return nil end
   local f = io.open(_G.AutoFps_GetSavePath(), "r")
   if not f then return nil end
-  local savedRadius, savedLimit, savedMapMatch
+  local savedRadius, savedLimit, savedMapMatch, savedMapMatchV2
   local header = f:read("*l")
   if header ~= "ERFPS1" then f:close() return nil end
   while true do
@@ -2152,6 +2165,8 @@ function _G.AutoFps_Load(cfg)
       savedLimit = tonumber(line:sub(7))
     elseif line:sub(1, 9) == "mapmatch=" then
       savedMapMatch = tonumber(line:sub(10))
+    elseif line:sub(1, 12) == "mapmatch_v2=" then
+      savedMapMatchV2 = tonumber(line:sub(13))
     else
       local parts = {}
       for tok in line:gmatch("[^,]+") do parts[#parts + 1] = tok end
@@ -2179,8 +2194,11 @@ function _G.AutoFps_Load(cfg)
   if savedRadius and savedRadius &gt; 0 then
     writeFloat(cfg + 0x800, savedRadius)
   end
-  if savedMapMatch ~= nil then
+  if savedMapMatch ~= nil and savedMapMatchV2 ~= nil then
     writeFloat(cfg + 0x804, (savedMapMatch &gt;= 0.5) and 1 or 0)
+  else
+    -- 旧存档没有版本行：默认迁移到“仅同地图”
+    writeFloat(cfg + 0x804, 1)
   end
   return savedLimit
 end
@@ -2365,7 +2383,7 @@ local function tick()
     end
     local txt
     if cnt == 0 then
-      txt = "SoulMods：未加载（需 SoulSplitter / 速通计时器）"
+      txt = "SoulMods：未加载（需 SoulSplitter）"
     elseif cnt == 1 then
       txt = "SoulMods：已加载 (1 份)"
     else
