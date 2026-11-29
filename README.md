@@ -51,8 +51,8 @@ All files share the same save data on disk.
   It loads `soulmods_x64.dll` into the game, and that module exports the two
   globals this table writes: `ER_FPS_PATCH_ENABLED` (byte) and
   `ER_FPS_CUSTOM_LIMIT` (float). **You never inject a DLL by hand** - just keep
-  SoulSplitter attached. Until it is loaded, the FPS Patch row shows
-  `WAIT (SoulMods)`.
+  SoulSplitter attached. If you enable FPS Patch before SoulMods is loaded,
+  the row stays on `WAIT (SoulMods)`.
 
 ## Usage
 
