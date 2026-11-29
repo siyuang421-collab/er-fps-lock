@@ -4,6 +4,12 @@ A [Cheat Engine](https://cheatengine.org/) table for **Elden Ring** speedruns.
 It adds automatic FPS switching based on your in-game position, on top of a
 manual FPS limit.
 
+## Demo
+
+[![Elden Ring FPS Lock — 1440p demo](docs/demo-cover.jpg)](https://siyuang421-collab.github.io/er-fps-lock/)
+
+▶ [Watch the 1440p demo](https://siyuang421-collab.github.io/er-fps-lock/) · [Download the original MP4](https://github.com/siyuang421-collab/er-fps-lock/releases/download/v1.2/EldenRing-FPS-Lock-Demo-1440p.mp4)
+
 ## Features
 
 - **FPS Patch** — lock the game to a custom frame rate (20–60 FPS) via the
