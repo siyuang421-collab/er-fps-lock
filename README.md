@@ -53,7 +53,7 @@ All files share the same save data on disk.
 ## Requirements
 
 - Cheat Engine 7.x
-- SoulSplitter (or the LiveSplit SoulSplitter component, a.k.a. "速通计时器").
+- SoulSplitter (or the LiveSplit SoulSplitter component).
   It loads `soulmods_x64.dll` into the game, and that module exports the two
   globals this table writes: `ER_FPS_PATCH_ENABLED` (byte) and
   `ER_FPS_CUSTOM_LIMIT` (float). **You never inject a DLL by hand** - just keep
@@ -94,8 +94,8 @@ that `.txt` into the same `%USERPROFILE%\EldenRingFps` folder on the other PC.
   not attached yet and nothing will be limited until it is.
 - **Keep exactly one timer running.** SoulSplitter unloads nothing when it exits,
   and Windows treats the same DLL at two different paths as two separate modules.
-  If you launch LiveSplit from one copy of `速通计时器` and later from another
-  copy in a different folder, the game ends up with two `soulmods_x64.dll`. CE then
+  If you launch LiveSplit from one folder and later launch it again from a
+  different folder, the game ends up with two `soulmods_x64.dll`. CE then
   writes into one copy while the other one drives the frame limiter, so the lock
   silently does nothing. The `SoulMods:` row shows `1 copy` when it is clean; if
   it shows 2 or more, close every timer, restart the game, then start one timer.
