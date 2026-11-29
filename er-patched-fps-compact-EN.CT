@@ -37,6 +37,12 @@ pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)</AssemblerScript>
       <VariableType>Float</VariableType>
       <Address>ER_FPS_CUSTOM_LIMIT</Address>
     </CheatEntry>
+        <CheatEntry>
+          <ID>10</ID>
+          <Description>"SoulMods: detecting"</Description>
+          <Color>66CCFF</Color>
+          <GroupHeader>1</GroupHeader>
+        </CheatEntry>
     <CheatEntry>
       <ID>3</ID>
       <Description>"[Instructions]"</Description>
@@ -58,13 +64,13 @@ pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)</AssemblerScript>
         </CheatEntry>
         <CheatEntry>
           <ID>6</ID>
-          <Description>"- Tick a list row to delete it; use Set FPS button to edit open-point FPS (20-60)"</Description>
+          <Description>"- Tick a list row to delete that point; use Set FPS to change an open point's frame rate (20-60)"</Description>
           <Color>00FFFF</Color>
           <GroupHeader>1</GroupHeader>
         </CheatEntry>
         <CheatEntry>
           <ID>7</ID>
-          <Description>"- Requires the injected DLL; shows WAIT until symbols are ready"</Description>
+          <Description>"- No manual DLL injection: SoulSplitter / the timer loads SoulMods automatically; rows show WAIT (SoulMods) until loaded"</Description>
           <Color>00FFFF</Color>
           <GroupHeader>1</GroupHeader>
         </CheatEntry>
@@ -72,6 +78,12 @@ pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)</AssemblerScript>
           <ID>8</ID>
           <Description>"Good luck with your speedruns!"</Description>
           <Color>00FF00</Color>
+          <GroupHeader>1</GroupHeader>
+        </CheatEntry>
+        <CheatEntry>
+          <ID>9</ID>
+          <Description>"- Map match defaults to any map (points fire by distance on every map); toggle it if a point fires somewhere it shouldn't"</Description>
+          <Color>00FFFF</Color>
           <GroupHeader>1</GroupHeader>
         </CheatEntry>
       </CheatEntries>
@@ -91,13 +103,14 @@ pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)</AssemblerScript>
 {$lua}
 if syntaxcheck then return end
 -- ============================================================
--- ID 101 位置触发主开关 ENABLE 脚本（纯 Lua 版，用于语法验证）
+-- ID 101 position-trigger main switch, ENABLE script (Lua-only, kept for syntax checks)
 -- ============================================================
 local MAXSLOT    = 80
 local SLOTSIZE   = 24
 local RADIUS_OFF = 0x800
+local MAPMODE_OFF = 0x804
 
--- 互斥：FPS Patch(ID1) 已激活时，阻止启用位置触发（GUI 点击必然执行此段）
+-- Mutual exclusion: refuse to enable the trigger while FPS Patch (ID1) is active (a GUI click always runs this part)
 do
   local _r1 = getAddressList().getMemoryRecordByID(1)
   if _r1 and _r1.Active then
@@ -121,28 +134,33 @@ if _G.AutoFps_Timer then
   _G.AutoFps_Timer = nil
 end
 
--- 分配内存
+-- Allocate the config block
 if not _G.AutoFps_Config then
   _G.AutoFps_Config = allocateMemory(2304)
   registerSymbol("AutoFps_Config", _G.AutoFps_Config)
 end
 local cfg = _G.AutoFps_Config
 
--- 记录启用位置触发前的手动帧率（关闭时若需恢复手动帧用）
+-- Cache of the point we are currently inside
+_G.AutoFps_CurKey = nil
+    _G.AutoFps_Latch = nil
+_G.AutoFps_LastSig = nil
+
+-- Remember the manual FPS limit from before the trigger was enabled (used when it must be restored on disable)
 pcall(function() _G.AutoFps_ManualLimit = readFloat("ER_FPS_CUSTOM_LIMIT") end)
 
--- 默认半径
+-- Default radius
 if readFloat(cfg + RADIUS_OFF) == 0 then
   writeFloat(cfg + RADIUS_OFF, 5.0)
 end
 
--- 从保存文件恢复上次的点位（文件不存在则跳过）
+-- Restore points from the save file (skip when the file does not exist)
 if _G.AutoFps_Load then pcall(_G.AutoFps_Load, cfg) end
 
 _G.AutoFps_EntrySlot = {}
 local descCache = {}
 
--- AOB 扫描：得到固定的全局指针变量地址（实例会随坐赐福/传送变化，不能缓存实例）
+-- AOB scan: get the fixed address of the global pointer variable (the instance changes on rest/teleport, so never cache the instance)
 local function scanWcm()
   pcall(unregisterSymbol, "WorldChrMan_AOB")
   local ok = autoAssemble([[
@@ -157,7 +175,7 @@ registersymbol(WorldChrMan_AOB)
   return _G.AutoFps_PtrVarAddr ~= 0
 end
 
--- 每次从固定指针变量读取当前 WorldChrMan 实例（坐赐福/传送后自动拿到新实例）
+-- Read the current WorldChrMan instance from that pointer every time (a new instance after resting or teleporting is picked up automatically)
 local function getWcm()
   if not _G.AutoFps_PtrVarAddr or _G.AutoFps_PtrVarAddr == 0 then return 0 end
   local inst = readQword(_G.AutoFps_PtrVarAddr)
@@ -200,7 +218,7 @@ local function setDesc(eid, text)
   end
 end
 
--- 列表刷新
+-- Refresh the point list
 local function refreshList()
   _G.AutoFps_EntrySlot = {}
   local openLine = 0
@@ -233,13 +251,30 @@ local function refreshList()
   for k = closeLine, 39 do setDesc(300 + k, " ") end
 end
 
--- 触发检测
+-- Trigger check: pick the nearest point in range; write only when it changes
+local function slotInfo(i)
+  local off = i * SLOTSIZE
+  local mID = readInteger(cfg + off)
+  if mID == 0 then return nil end
+  return mID, readInteger(cfg + off + 16),
+    readFloat(cfg + off + 4), readFloat(cfg + off + 8), readFloat(cfg + off + 12),
+    readFloat(cfg + off + 20)
+end
+
+local function samePoint(l, i)
+  local mID, st, sx, sy, sz = slotInfo(i)
+  if mID == nil or mID ~= l.mID or st ~= l.type then return false end
+  return math.abs(sx - l.x) &lt;= 0.01 and math.abs(sy - l.y) &lt;= 0.01 and math.abs(sz - l.z) &lt;= 0.01
+end
+
 local function checkTrigger(p)
   local radius = readFloat(cfg + RADIUS_OFF)
+  local sameMapOnly = readFloat(cfg + MAPMODE_OFF) &gt;= 0.5
+  local bestSlot, bestType, bestFps, bestDist = nil, nil, 0, nil
   for i = 0, MAXSLOT - 1 do
     local off = i * SLOTSIZE
     local mID = readInteger(cfg + off)
-    if mID ~= 0 and p.mapID == mID then
+    if mID ~= 0 and ((not sameMapOnly) or p.mapID == mID) then
       local sx = readFloat(cfg + off + 4)
       local sy = readFloat(cfg + off + 8)
       local sz = readFloat(cfg + off + 12)
@@ -247,35 +282,86 @@ local function checkTrigger(p)
       local fps = readFloat(cfg + off + 20)
       local d = math.sqrt((p.x - sx)^2 + (p.y - sy)^2 + (p.z - sz)^2)
       if d &lt; radius then
-        if st == 1 then
-          pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 1)
-          if fps &gt;= 20 and fps &lt;= 60 then
-            pcall(writeFloat, "ER_FPS_CUSTOM_LIMIT", fps)
-          end
-          _G.__ER_FPS_WANTED = true
-          setDesc(1, string.format("FPS Patch [%.0f auto]", fps))
-        elseif st == 2 then
-          pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)
-          _G.__ER_FPS_WANTED = false
-          setDesc(1, "FPS Patch [OFF auto]")
+        -- On equal distance the close point wins, so overlapping zones do not flicker
+        if bestDist == nil or d &lt; bestDist or (d == bestDist and st == 2 and bestType ~= 2) then
+          bestSlot, bestType, bestFps, bestDist = i, st, fps, d
         end
       end
     end
+  end
+
+  -- An open point keeps its FPS until you hit a close point or that point gets deleted
+  if bestSlot ~= nil then
+    if bestType == 1 then
+      local mID, st, sx, sy, sz, fps = slotInfo(bestSlot)
+      if mID ~= nil then
+        local l = _G.AutoFps_Latch
+        if l == nil or l.slot ~= bestSlot or l.mID ~= mID or l.type ~= st
+           or math.abs(l.x - sx) &gt; 0.01 or math.abs(l.y - sy) &gt; 0.01 or math.abs(l.z - sz) &gt; 0.01 then
+          l = {slot = bestSlot, mID = mID, type = st, x = sx, y = sy, z = sz, fps = fps}
+          _G.AutoFps_Latch = l
+        end
+        l.fps = fps
+      end
+    else
+      _G.AutoFps_Latch = nil
+    end
+  elseif _G.AutoFps_Latch ~= nil then
+    local l = _G.AutoFps_Latch
+    if samePoint(l, l.slot) then
+      local _, _, _, _, _, fps = slotInfo(l.slot)
+      l.fps = fps
+    else
+      _G.AutoFps_Latch = nil
+    end
+  end
+
+  local wantOn, wantFps = 0, nil
+  if _G.AutoFps_Latch ~= nil then
+    wantOn = 1
+    wantFps = _G.AutoFps_Latch.fps
+  end
+
+  -- Compare with the real variables every tick and write back after an external reset
+  local okb, curOn = pcall(readBytes, "ER_FPS_PATCH_ENABLED", 1, false)
+  if not okb or type(curOn) ~= "number" then return end
+  if curOn ~= wantOn then
+    pcall(writeBytes, "ER_FPS_PATCH_ENABLED", wantOn)
+  end
+  if wantOn == 1 and wantFps ~= nil and wantFps &gt;= 20 and wantFps &lt;= 60 then
+    local okf, curFps = pcall(readFloat, "ER_FPS_CUSTOM_LIMIT")
+    if (not okf) or curFps ~= wantFps then
+      pcall(writeFloat, "ER_FPS_CUSTOM_LIMIT", wantFps)
+    end
+  end
+
+  _G.__ER_FPS_WANTED = (wantOn == 1)
+
+  local desc
+  if wantOn == 1 then
+    desc = string.format("FPS Patch [%.0f auto]", wantFps)
+  else
+    desc = "FPS Patch [OFF auto]"
+  end
+  if desc ~= _G.__ER_FPS_AUTO_DESC then
+    _G.__ER_FPS_AUTO_DESC = desc
+    setDesc(1, desc)
   end
 end
 
 local saveCounter = 0
 _G.AutoFps_Timer = createTimer(getMainForm())
-_G.AutoFps_Timer.Interval = 500
+_G.AutoFps_Timer.Interval = 300
 _G.AutoFps_Timer.OnTimer = function()
   pcall(function()
     setDesc(102, string.format("Trigger radius (m): %.1f  [click to edit]", readFloat(cfg + RADIUS_OFF)))
-    -- 指针变量地址固定，仅在尚未扫描到（或游戏重启后失效）时重新扫描；
-    -- 实例地址每次由 getWcm() 重新读取，坐赐福/传送后自动更新
+    setDesc(165, (readFloat(cfg + MAPMODE_OFF) &gt;= 0.5) and "Map match: same map only  [click to toggle]" or "Map match: any map  [click to toggle]")
+    -- The pointer variable address is fixed; rescan only when it has not been found yet (or after a game restart invalidated it);
+    -- The instance itself is re-read by getWcm() every time, so resting or teleporting updates it automatically
     if not _G.AutoFps_PtrVarAddr or _G.AutoFps_PtrVarAddr == 0 then
       scanWcm()
     end
-    -- 列表刷新独立于角色读取：即使读不到角色位置，点位列表也要显示
+    -- The list refresh is independent of the player read: the points must show even when the position cannot be read
     refreshList()
     local p = readPos()
     if not p then
@@ -285,10 +371,15 @@ _G.AutoFps_Timer.OnTimer = function()
         string.format(" (%.1f,%.1f,%.1f)", p.x, p.y, p.z))
       checkTrigger(p)
     end
-    -- 每 10 次 tick（约 5 秒）自动保存一次，防止 CE 崩溃/强杀丢失点位
-    saveCounter = saveCounter + 1
-    if saveCounter &gt;= 10 then
-      saveCounter = 0
+    -- Save only when points/radius/map mode actually changed
+    local sig = string.format("%.3f|%.0f", readFloat(cfg + RADIUS_OFF), readFloat(cfg + MAPMODE_OFF))
+    for i = 0, MAXSLOT - 1 do
+      local o = i * SLOTSIZE
+      sig = sig .. "|" .. tostring(readInteger(cfg + o)) .. "," ..
+        tostring(readInteger(cfg + o + 16)) .. "," .. tostring(readFloat(cfg + o + 20))
+    end
+    if sig ~= _G.AutoFps_LastSig then
+      _G.AutoFps_LastSig = sig
       if _G.AutoFps_Save then _G.AutoFps_Save(cfg) end
     end
   end)
@@ -298,24 +389,30 @@ getAddressList().getMemoryRecordByID(101).Description = "Enable Position Trigger
 [DISABLE]
 {$lua}
 if syntaxcheck then return end
--- ID 101 DISABLE 清理脚本
+-- ID 101 DISABLE cleanup script
 if syntaxcheck then return end
 _G.AutoFps_Active = false
 _G.__ER_FPS_RESYNC = true
+_G.AutoFps_CurKey = nil
+_G.__ER_FPS_AUTO_DESC = nil
+_G.AutoFps_Latch = nil
 
--- 关闭位置触发时恢复帧率：判断用户是否手动开着 FPS Patch(ID1)
+-- Restore FPS when the trigger is disabled: check whether the user has FPS Patch (ID1) on manually
 local id1 = getAddressList().getMemoryRecordByID(1)
 local manualPatch = (id1 ~= nil) and id1.Active
 if manualPatch then
-  -- 手动锁帧：保持 patch，恢复到启用位置触发前的手动帧率
+  -- Manual lock: keep the patch on and restore the manual FPS limit from before the trigger
   _G.__ER_FPS_WANTED = true
   pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 1)
   local ml = _G.AutoFps_ManualLimit
   if ml and ml &gt;= 20 and ml &lt;= 60 then
     pcall(writeFloat, "ER_FPS_CUSTOM_LIMIT", ml)
+  else
+    -- Fall back to the default cap if the manual limit was never captured
+    pcall(writeFloat, "ER_FPS_CUSTOM_LIMIT", 0)
   end
 else
-  -- 纯位置触发：关闭 patch，解除锁帧让游戏恢复原生帧率
+  -- Trigger only: turn the patch off and let the game return to its native frame rate
   _G.__ER_FPS_WANTED = false
   pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)
 end
@@ -326,7 +423,7 @@ if _G.AutoFps_Timer then
 end
 
 if _G.AutoFps_Config then
-  -- 释放内存前先保存到文件
+  -- Save to disk before freeing the block
   if _G.AutoFps_Save then pcall(_G.AutoFps_Save, _G.AutoFps_Config) end
   pcall(unregisterSymbol, "AutoFps_Config")
   pcall(deAlloc, _G.AutoFps_Config, 2304)
@@ -530,8 +627,66 @@ getMemoryRecordByID(164).Active=false
 </AssemblerScript>
         </CheatEntry>
         <CheatEntry>
+          <ID>165</ID>
+          <Description>"Map match: any map  [click to toggle]"</Description>
+          <Color>66CCFF</Color>
+          <VariableType>Auto Assembler Script</VariableType>
+          <AssemblerScript>[ENABLE]
+{$lua}
+if syntaxcheck then return end
+if not _G.AutoFps_Config then getMemoryRecordByID(165).Active=false return end
+if readFloat(_G.AutoFps_Config + 0x804) &gt;= 0.5 then
+  writeFloat(_G.AutoFps_Config + 0x804, 0)
+else
+  writeFloat(_G.AutoFps_Config + 0x804, 1)
+end
+if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+local r165 = getMemoryRecordByID(165)
+if r165 then
+  if readFloat(_G.AutoFps_Config + 0x804) &gt;= 0.5 then
+    r165.Description = "Map match: same map only  [click to toggle]"
+  else
+    r165.Description = "Map match: any map  [click to toggle]"
+  end
+end
+if r165 then r165.Active = false end
+[DISABLE]
+{$lua}
+</AssemblerScript>
+        </CheatEntry>
+        <CheatEntry>
+          <ID>11</ID>
+          <Description>"Emergency unlock (Ctrl+F10)"</Description>
+          <Color>FF6666</Color>
+          <VariableType>Auto Assembler Script</VariableType>
+          <AssemblerScript>[ENABLE]
+{$lua}
+if syntaxcheck then return end
+pcall(writeBytes, "ER_FPS_PATCH_ENABLED", 0)
+_G.__ER_FPS_WANTED = false
+_G.AutoFps_CurKey = nil
+local r1 = getMemoryRecordByID(1)
+if r1 and r1.Active then r1.Active = false end
+local r101 = getMemoryRecordByID(101)
+if r101 and r101.Active then r101.Active = false end
+getMemoryRecordByID(11).Active = false
+[DISABLE]
+{$lua}
+</AssemblerScript>
+          <Hotkeys>
+            <Hotkey>
+              <Action>Activate</Action>
+              <Keys>
+                <Key>17</Key>
+                <Key>121</Key>
+              </Keys>
+              <ID>0</ID>
+            </Hotkey>
+          </Hotkeys>
+        </CheatEntry>
+        <CheatEntry>
           <ID>180</ID>
-          <Description>"── Open Points (tick row to delete) ──"</Description>
+          <Description>"── Open Points (tick a row to delete) ──"</Description>
           <Color>00FF66</Color>
           <GroupHeader>1</GroupHeader>
           <CheatEntries>
@@ -544,12 +699,13 @@ getMemoryRecordByID(164).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[200]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(200).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>201</ID>
@@ -560,12 +716,13 @@ getMemoryRecordByID(200).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[201]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(201).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>202</ID>
@@ -576,12 +733,13 @@ getMemoryRecordByID(201).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[202]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(202).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>203</ID>
@@ -592,12 +750,13 @@ getMemoryRecordByID(202).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[203]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(203).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>204</ID>
@@ -608,12 +767,13 @@ getMemoryRecordByID(203).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[204]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(204).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>205</ID>
@@ -624,12 +784,13 @@ getMemoryRecordByID(204).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[205]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(205).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>206</ID>
@@ -640,12 +801,13 @@ getMemoryRecordByID(205).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[206]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(206).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>207</ID>
@@ -656,12 +818,13 @@ getMemoryRecordByID(206).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[207]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(207).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>208</ID>
@@ -672,12 +835,13 @@ getMemoryRecordByID(207).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[208]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(208).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>209</ID>
@@ -688,12 +852,13 @@ getMemoryRecordByID(208).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[209]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(209).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>210</ID>
@@ -704,12 +869,13 @@ getMemoryRecordByID(209).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[210]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(210).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>211</ID>
@@ -720,12 +886,13 @@ getMemoryRecordByID(210).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[211]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(211).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>212</ID>
@@ -736,12 +903,13 @@ getMemoryRecordByID(211).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[212]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(212).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>213</ID>
@@ -752,12 +920,13 @@ getMemoryRecordByID(212).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[213]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(213).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>214</ID>
@@ -768,12 +937,13 @@ getMemoryRecordByID(213).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[214]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(214).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>215</ID>
@@ -784,12 +954,13 @@ getMemoryRecordByID(214).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[215]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(215).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>216</ID>
@@ -800,12 +971,13 @@ getMemoryRecordByID(215).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[216]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(216).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>217</ID>
@@ -816,12 +988,13 @@ getMemoryRecordByID(216).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[217]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(217).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>218</ID>
@@ -832,12 +1005,13 @@ getMemoryRecordByID(217).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[218]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(218).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>219</ID>
@@ -848,12 +1022,13 @@ getMemoryRecordByID(218).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[219]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(219).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>220</ID>
@@ -864,12 +1039,13 @@ getMemoryRecordByID(219).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[220]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(220).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>221</ID>
@@ -880,12 +1056,13 @@ getMemoryRecordByID(220).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[221]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(221).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>222</ID>
@@ -896,12 +1073,13 @@ getMemoryRecordByID(221).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[222]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(222).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>223</ID>
@@ -912,12 +1090,13 @@ getMemoryRecordByID(222).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[223]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(223).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>224</ID>
@@ -928,12 +1107,13 @@ getMemoryRecordByID(223).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[224]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(224).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>225</ID>
@@ -944,12 +1124,13 @@ getMemoryRecordByID(224).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[225]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(225).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>226</ID>
@@ -960,12 +1141,13 @@ getMemoryRecordByID(225).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[226]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(226).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>227</ID>
@@ -976,12 +1158,13 @@ getMemoryRecordByID(226).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[227]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(227).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>228</ID>
@@ -992,12 +1175,13 @@ getMemoryRecordByID(227).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[228]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(228).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>229</ID>
@@ -1008,12 +1192,13 @@ getMemoryRecordByID(228).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[229]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(229).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>230</ID>
@@ -1024,12 +1209,13 @@ getMemoryRecordByID(229).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[230]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(230).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>231</ID>
@@ -1040,12 +1226,13 @@ getMemoryRecordByID(230).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[231]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(231).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>232</ID>
@@ -1056,12 +1243,13 @@ getMemoryRecordByID(231).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[232]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(232).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>233</ID>
@@ -1072,12 +1260,13 @@ getMemoryRecordByID(232).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[233]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(233).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>234</ID>
@@ -1088,12 +1277,13 @@ getMemoryRecordByID(233).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[234]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(234).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>235</ID>
@@ -1104,12 +1294,13 @@ getMemoryRecordByID(234).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[235]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(235).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>236</ID>
@@ -1120,12 +1311,13 @@ getMemoryRecordByID(235).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[236]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(236).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>237</ID>
@@ -1136,12 +1328,13 @@ getMemoryRecordByID(236).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[237]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(237).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>238</ID>
@@ -1152,12 +1345,13 @@ getMemoryRecordByID(237).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[238]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(238).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>239</ID>
@@ -1168,18 +1362,19 @@ getMemoryRecordByID(238).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[239]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(239).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
           </CheatEntries>
         </CheatEntry>
         <CheatEntry>
           <ID>181</ID>
-          <Description>"── Close Points (tick row to delete) ──"</Description>
+          <Description>"── Close Points (tick a row to delete) ──"</Description>
           <Color>FF6666</Color>
           <GroupHeader>1</GroupHeader>
           <CheatEntries>
@@ -1192,12 +1387,13 @@ getMemoryRecordByID(239).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[300]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(300).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>301</ID>
@@ -1208,12 +1404,13 @@ getMemoryRecordByID(300).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[301]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(301).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>302</ID>
@@ -1224,12 +1421,13 @@ getMemoryRecordByID(301).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[302]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(302).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>303</ID>
@@ -1240,12 +1438,13 @@ getMemoryRecordByID(302).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[303]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(303).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>304</ID>
@@ -1256,12 +1455,13 @@ getMemoryRecordByID(303).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[304]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(304).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>305</ID>
@@ -1272,12 +1472,13 @@ getMemoryRecordByID(304).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[305]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(305).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>306</ID>
@@ -1288,12 +1489,13 @@ getMemoryRecordByID(305).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[306]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(306).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>307</ID>
@@ -1304,12 +1506,13 @@ getMemoryRecordByID(306).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[307]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(307).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>308</ID>
@@ -1320,12 +1523,13 @@ getMemoryRecordByID(307).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[308]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(308).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>309</ID>
@@ -1336,12 +1540,13 @@ getMemoryRecordByID(308).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[309]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(309).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>310</ID>
@@ -1352,12 +1557,13 @@ getMemoryRecordByID(309).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[310]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(310).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>311</ID>
@@ -1368,12 +1574,13 @@ getMemoryRecordByID(310).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[311]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(311).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>312</ID>
@@ -1384,12 +1591,13 @@ getMemoryRecordByID(311).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[312]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(312).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>313</ID>
@@ -1400,12 +1608,13 @@ getMemoryRecordByID(312).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[313]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(313).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>314</ID>
@@ -1416,12 +1625,13 @@ getMemoryRecordByID(313).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[314]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(314).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>315</ID>
@@ -1432,12 +1642,13 @@ getMemoryRecordByID(314).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[315]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(315).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>316</ID>
@@ -1448,12 +1659,13 @@ getMemoryRecordByID(315).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[316]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(316).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>317</ID>
@@ -1464,12 +1676,13 @@ getMemoryRecordByID(316).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[317]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(317).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>318</ID>
@@ -1480,12 +1693,13 @@ getMemoryRecordByID(317).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[318]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(318).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>319</ID>
@@ -1496,12 +1710,13 @@ getMemoryRecordByID(318).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[319]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(319).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>320</ID>
@@ -1512,12 +1727,13 @@ getMemoryRecordByID(319).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[320]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(320).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>321</ID>
@@ -1528,12 +1744,13 @@ getMemoryRecordByID(320).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[321]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(321).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>322</ID>
@@ -1544,12 +1761,13 @@ getMemoryRecordByID(321).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[322]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(322).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>323</ID>
@@ -1560,12 +1778,13 @@ getMemoryRecordByID(322).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[323]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(323).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>324</ID>
@@ -1576,12 +1795,13 @@ getMemoryRecordByID(323).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[324]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(324).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>325</ID>
@@ -1592,12 +1812,13 @@ getMemoryRecordByID(324).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[325]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(325).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>326</ID>
@@ -1608,12 +1829,13 @@ getMemoryRecordByID(325).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[326]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(326).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>327</ID>
@@ -1624,12 +1846,13 @@ getMemoryRecordByID(326).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[327]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(327).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>328</ID>
@@ -1640,12 +1863,13 @@ getMemoryRecordByID(327).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[328]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(328).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>329</ID>
@@ -1656,12 +1880,13 @@ getMemoryRecordByID(328).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[329]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(329).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>330</ID>
@@ -1672,12 +1897,13 @@ getMemoryRecordByID(329).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[330]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(330).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>331</ID>
@@ -1688,12 +1914,13 @@ getMemoryRecordByID(330).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[331]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(331).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>332</ID>
@@ -1704,12 +1931,13 @@ getMemoryRecordByID(331).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[332]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(332).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>333</ID>
@@ -1720,12 +1948,13 @@ getMemoryRecordByID(332).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[333]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(333).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>334</ID>
@@ -1736,12 +1965,13 @@ getMemoryRecordByID(333).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[334]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(334).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>335</ID>
@@ -1752,12 +1982,13 @@ getMemoryRecordByID(334).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[335]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(335).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>336</ID>
@@ -1768,12 +1999,13 @@ getMemoryRecordByID(335).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[336]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(336).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>337</ID>
@@ -1784,12 +2016,13 @@ getMemoryRecordByID(336).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[337]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(337).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>338</ID>
@@ -1800,12 +2033,13 @@ getMemoryRecordByID(337).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[338]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(338).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
             <CheatEntry>
               <ID>339</ID>
@@ -1816,12 +2050,13 @@ getMemoryRecordByID(338).Active=false
 {$lua}
 if syntaxcheck then return end
 local s = _G.AutoFps_EntrySlot and _G.AutoFps_EntrySlot[339]
-if s then writeInteger(_G.AutoFps_Config + s*24, 0)
-if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end end
+if s then
+  writeInteger(_G.AutoFps_Config + s*24, 0)
+  if _G.AutoFps_Save then _G.AutoFps_Save(_G.AutoFps_Config) end
+end
 getMemoryRecordByID(339).Active=false
 [DISABLE]
-{$lua}
-</AssemblerScript>
+{$lua}</AssemblerScript>
             </CheatEntry>
           </CheatEntries>
         </CheatEntry>
@@ -1830,10 +2065,10 @@ getMemoryRecordByID(339).Active=false
   </CheatEntries>
   <UserdefinedSymbols/>
   <LuaScript>-- ============================================================
--- 顶层脚本：UI 美化 + 自动附加 + DLL 符号等待 + FPS 持久化
+-- Top-level script: UI polish + auto attach + DLL symbol wait + FPS persistence
 -- ============================================================
 
--- ---------- UI 美化 ----------
+-- ---------- UI polish ----------
 getMainForm().Splitter1.Visible = false
 getMainForm().Panel4.Visible = false
 getMainForm().Panel5.Visible = false
@@ -1849,15 +2084,15 @@ end
 al.Header.Sections[1].MinWidth = 200
 al.Header.Sections[1].Width = 400
 
--- 缩小激活(勾选框)列，让描述文字整体向左靠
+-- Narrow the active (checkbox) column so the descriptions sit further left
 pcall(function()
   al.Header.Sections[0].MinWidth = 0
   al.Header.Sections[0].Width = 42
 end)
 
--- ---------- 持久化全局函数（点位/半径/FPS限制） ----------
--- 保存到 用户主目录\EldenRingFps：路径固定可预测，不受"文档"被重定向到
--- D盘/OneDrive影响；os.getenv("USERPROFILE") 每台机器自动适配用户名
+-- ---------- Persistence globals (points / radius / FPS limit) ----------
+-- Saved under %USERPROFILE%\EldenRingFps: a fixed, predictable path that is not affected by
+-- Documents being redirected to another drive or OneDrive; os.getenv("USERPROFILE") adapts to every machine
 function _G.AutoFps_GetSaveDir()
   local up = os.getenv("USERPROFILE") or getCheatEngineDir()
   local dir = up .. [[\EldenRingFps]]
@@ -1879,6 +2114,7 @@ function _G.AutoFps_Save(cfg)
   f:write("ERFPS1\n")
   f:write("radius=" .. tostring(radius) .. "\n")
   f:write("limit=" .. tostring(limit) .. "\n")
+  f:write("mapmatch=" .. tostring(readFloat(cfg + 0x804)) .. "\n")
   for i = 0, 79 do
     local off = i * 24
     local mID = readInteger(cfg + off)
@@ -1900,7 +2136,7 @@ function _G.AutoFps_Load(cfg)
   if not cfg or cfg == 0 then return nil end
   local f = io.open(_G.AutoFps_GetSavePath(), "r")
   if not f then return nil end
-  local savedRadius, savedLimit
+  local savedRadius, savedLimit, savedMapMatch
   local header = f:read("*l")
   if header ~= "ERFPS1" then f:close() return nil end
   while true do
@@ -1910,6 +2146,8 @@ function _G.AutoFps_Load(cfg)
       savedRadius = tonumber(line:sub(8))
     elseif line:sub(1, 6) == "limit=" then
       savedLimit = tonumber(line:sub(7))
+    elseif line:sub(1, 9) == "mapmatch=" then
+      savedMapMatch = tonumber(line:sub(10))
     else
       local parts = {}
       for tok in line:gmatch("[^,]+") do parts[#parts + 1] = tok end
@@ -1937,10 +2175,13 @@ function _G.AutoFps_Load(cfg)
   if savedRadius and savedRadius &gt; 0 then
     writeFloat(cfg + 0x800, savedRadius)
   end
+  if savedMapMatch ~= nil then
+    writeFloat(cfg + 0x804, (savedMapMatch &gt;= 0.5) and 1 or 0)
+  end
   return savedLimit
 end
 
--- 只读取保存文件里的 limit（CE 重启、config 尚未分配时用）
+-- Read only the saved limit (used after a CE restart, before the config block exists)
 function _G.AutoFps_ReadSavedLimit()
   local f = io.open(_G.AutoFps_GetSavePath(), "r")
   if not f then return nil end
@@ -1959,7 +2200,7 @@ function _G.AutoFps_ReadSavedLimit()
   return result
 end
 
--- ---------- 配置 ----------
+-- ---------- Config ----------
 local PROCESS_NAME = "eldenring.exe"
 local SYM_PATCH    = "ER_FPS_PATCH_ENABLED"
 local SYM_LIMIT    = "ER_FPS_CUSTOM_LIMIT"
@@ -1994,7 +2235,7 @@ local function patchRecord()
 end
 
 local function setLabel(state)
-  -- 位置触发激活期间，ID1 描述完全交给位置 timer（[45 自动]/[OFF 自动]）
+  -- While the trigger is active the ID1 description belongs to the trigger timer ([45 auto] / [OFF auto])
   if _G.AutoFps_Active then return end
   if state == lastLabel then return end
   lastLabel = state
@@ -2038,7 +2279,7 @@ if _G.__ER_FPS_WANTED == nil then
 end
 
 local function tick()
-  -- 位置触发刚关闭时，强制重新同步一次 label
+  -- Force one label resync right after the trigger is switched off
   if _G.__ER_FPS_RESYNC then
     lastLabel = nil
     _G.__ER_FPS_RESYNC = nil
@@ -2078,14 +2319,14 @@ local function tick()
         reinitCooldown = REINIT_COOLDOWN
         pcall(reinitializeSymbolhandler, false)
       end
-      if _G.__ER_FPS_WANTED then setLabel("WAIT") else setLabel("OFF") end
+      if _G.__ER_FPS_WANTED then setLabel("WAIT (SoulMods)") else setLabel("OFF") end
       return
     end
   end
 
   if not initialized then
     if _G.__ER_FPS_LAST_LIMIT == nil then
-      -- CE 重启后全局丢失，尝试从保存文件恢复上次帧率
+      -- Lua globals are lost on a CE restart, so try to restore the last FPS limit from the save file
       local fl = _G.AutoFps_ReadSavedLimit()
       if fl and fl &gt;= 20 and fl &lt;= 60 then
         _G.__ER_FPS_LAST_LIMIT = fl
@@ -2098,15 +2339,38 @@ local function tick()
     initialized = true
   end
 
-  -- FPS限制行显示当前数值（值列已隐藏，用描述展示）
+  -- The FPS Limit row shows its value in the description (the value column is hidden)
   pcall(function()
     local rec2 = getAddressList().getMemoryRecordByID(2)
-    if rec2 then
-      rec2.Description = string.format("FPS Limit: %.1f", readFloat(SYM_LIMIT))
+    local txt2 = string.format("FPS Limit: %.1f", readFloat(SYM_LIMIT))
+    if rec2 and _G.__FPS_ROW2 ~= txt2 then
+      _G.__FPS_ROW2 = txt2
+      rec2.Description = txt2
     end
   end)
 
-  -- 位置触发激活时，patch 字节控制权交给位置 timer，这里只做 FPS 持久化
+  -- SoulMods state: more than one copy means lock writes never reach the game
+  pcall(function()
+    local cnt = 0
+    local mods = enumModules()
+    if mods then
+      for _, m in ipairs(mods) do
+        local nm = tostring(m.Name or m.ModuleName or "")
+        if nm:lower():find("soulmods") then cnt = cnt + 1 end
+      end
+    end
+    local txt
+    if cnt == 0 then
+      txt = "SoulMods: not loaded (needs SoulSplitter / timer)"
+    elseif cnt == 1 then
+      txt = "SoulMods: loaded (1 copy)"
+    else
+      txt = string.format("SoulMods: %d copies - keep only one timer!", cnt)
+    end
+    setDesc(10, txt)
+  end)
+
+  -- While the trigger is active the trigger timer owns the patch byte; this tick only persists the FPS limit
   local cur = readFlag()
   if cur == nil then
     symbolsLoaded = false
@@ -2156,7 +2420,7 @@ timer.Interval = INTERVAL_MS
 timer.OnTimer = function() pcall(tick) end
 _G.__ER_FPS_PERSIST_TIMER = timer
 
--- 在界面上显示点位保存文件的实际路径，方便分发时知道 txt 放哪
+-- Show the real path of the save file so people know where the txt goes when sharing points
 pcall(function()
   if _G.AutoFps_GetSavePath then
     local r151 = getAddressList().getMemoryRecordByID(151)
@@ -2164,7 +2428,7 @@ pcall(function()
   end
 end)
 
--- ---------- 双击开锁点行直接改帧数 ----------
+-- ---------- Double-click an open point to edit its FPS ----------
 pcall(function()
   local tree = getAddressList().List
   tree.OnDblClick = function(sender)
@@ -2174,7 +2438,7 @@ pcall(function()
       if not rec then return end
       local id = rec.ID
       if id == 2 then
-        -- FPS 限制行：双击直接改 ER_FPS_CUSTOM_LIMIT
+        -- FPS Limit row: double-click writes ER_FPS_CUSTOM_LIMIT
         pcall(getMainForm().bringToFront)
         local okL, curL = pcall(readFloat, "ER_FPS_CUSTOM_LIMIT")
         local init = okL and string.format("%.0f", curL) or "60"
@@ -2196,7 +2460,7 @@ pcall(function()
         if newFps == nil then return end
         local fps = tonumber(newFps)
         if not fps or fps &lt; 20 or fps &gt; 60 then
-          showMessage("FPS must be between 20 and 60") return
+          showMessage("FPS must be 20-60") return
         end
         writeFloat(_G.AutoFps_Config + slot*24 + 20, fps)
         local okb, b = pcall(readBytes, "ER_FPS_PATCH_ENABLED", 1, false)
@@ -2209,7 +2473,7 @@ pcall(function()
   end
 end)
 
--- ---------- 统一恢复：非手动锁帧时写 patch=0 解除，并保存点位 ----------
+-- ---------- Unified restore: write patch=0 when the lock is not manual, then save the points ----------
 function _G.AutoFps_FullRestore()
   pcall(function()
     local al = getAddressList()
@@ -2225,9 +2489,9 @@ function _G.AutoFps_FullRestore()
   end)
 end
 
--- 直接关闭 CE 主窗口（不点开关）时，DISABLE 脚本可能不执行，
--- 用 OnClose 兜底，确保退出时游戏恢复原生帧率。
--- 必须返回传入的 CloseAction(ca)，否则默认 caNone 会导致窗口关不掉。
+-- Closing the CE window directly (without unticking) may skip the DISABLE scripts,
+-- so OnClose is the fallback that makes sure the game gets its native frame rate back.
+-- It has to return the incoming CloseAction(ca); returning nothing (caNone) makes the window unclosable.
 pcall(function()
   local oldOnClose = getMainForm().OnClose
   getMainForm().OnClose = function(sender, ca)
@@ -2240,8 +2504,8 @@ pcall(function()
   end
 end)
 
--- ---------- FPS Patch(ID1) 与位置锁帧(ID101) 互斥 ----------
--- OnActivate 在 before=true 时返回 false 可阻止本次激活
+-- ---------- FPS Patch (ID1) and Position Trigger (ID101) are mutually exclusive ----------
+-- An OnActivate handler returning false while before=true cancels the activation
 pcall(function()
   local al = getAddressList()
   local r1 = al.getMemoryRecordByID(1)
