@@ -80,13 +80,12 @@ All files share the same save data on disk.
 
 ## Where points are saved
 
-```
-%USERPROFILE%\EldenRingFps\er_fps_save.txt
-```
+The table saves to `%USERPROFILE%\EldenRingFps\er_fps_save.txt`.
 
-e.g. `C:\Users\<you>\EldenRingFps\er_fps_save.txt`. The table shows this path
-in the `Points saved to:` row. To share points with someone, copy that `.txt`
-into the same folder on their machine.
+`%USERPROFILE%` is resolved by Windows on every machine, so each person gets
+their own profile folder. There is no hard-coded username in the table; the
+`Points saved to:` row shows the path for that machine. To share points, copy
+that `.txt` into the same `%USERPROFILE%\EldenRingFps` folder on the other PC.
 
 ## Notes
 
